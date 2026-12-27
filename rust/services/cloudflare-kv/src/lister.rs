@@ -98,31 +98,45 @@ impl CloudflareKvLister {
         Ok(oio::Entry::new(&name, entry_metadata))
     }
 
+    /// List the file `path` and the directory `path/`, which can both exist.
+    ///
+    /// Keys arrive sorted by their UTF-8 bytes, so siblings such as `path-1` or `path.txt` can
+    /// put `path/` on a later page. Keep `ctx.done` as the cursor set it until `path/` is found
+    /// or can no longer appear.
     fn handle_non_recursive_file_list(
         &self,
         ctx: &mut oio::PageContext,
         result: &[CfKvListKey],
         root: &str,
     ) -> Result<()> {
-        if let Some(item) = result.iter().find(|item| item.name == self.path) {
-            let entry = self.build_entry_for_item(item, root)?;
-            ctx.entries.push_back(entry);
-            ctx.done = true;
-            return Ok(());
-        }
-
         let dir_prefix = format!("{}/", self.path);
-        if result.iter().any(|item| item.name.starts_with(&dir_prefix)) {
-            let path_name = relative_to_root(root, &self.path);
-            let entry = oio::Entry::new(&format!("{path_name}/"), {
-                let mut metadata = MetadataBuilder::dir();
-                metadata.etag(build_tmp_path_of(&path_name));
-                metadata.build()
-            });
-            ctx.entries.push_back(entry);
+
+        for item in result {
+            if item.name == self.path {
+                let entry = self.build_entry_for_item(item, root)?;
+                ctx.entries.push_back(entry);
+
+                // The key is the marker of `path/` itself, so its children add nothing.
+                if item.metadata.is_dir {
+                    ctx.done = true;
+                    break;
+                }
+            } else if item.name.starts_with(&dir_prefix) {
+                let path_name = relative_to_root(root, &self.path);
+                let entry = oio::Entry::new(&format!("{path_name}/"), {
+                    let mut metadata = MetadataBuilder::dir();
+                    metadata.etag(build_tmp_path_of(&path_name));
+                    metadata.build()
+                });
+                ctx.entries.push_back(entry);
+                ctx.done = true;
+                break;
+            } else if item.name > dir_prefix {
+                ctx.done = true;
+                break;
+            }
         }
 
-        ctx.done = true;
         Ok(())
     }
 }
@@ -353,6 +367,93 @@ mod tests {
 
             let entries = collect_entries(lister).await;
             assert!(entries.is_empty(), "expected no entries, got {entries:?}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_recursive_file_list_keeps_the_coexisting_directory() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let page = r#"{
+                "success": true,
+                "result_info": {"cursor": ""},
+                "result": [
+                    {"name": "a", "metadata": {"etag": "e1", "last_modified": "2026-01-01T00:00:00Z", "content_length": 1, "is_dir": false}},
+                    {"name": "a.txt", "metadata": {"etag": "e2", "last_modified": "2026-01-01T00:00:00Z", "content_length": 2, "is_dir": false}},
+                    {"name": "a/child", "metadata": {"etag": "e3", "last_modified": "2026-01-01T00:00:00Z", "content_length": 3, "is_dir": false}}
+                ]
+            }"#;
+            let (transport, _uris) = ListTransport::new(vec![page]);
+            let ctx = OperationContext::default().with_http_transport(HttpTransporter::new(transport));
+            let lister = CloudflareKvLister::new(test_core("/"), ctx, "a", false, Some(100));
+
+            let entries = collect_entries(lister).await;
+            assert_eq!(
+                entries,
+                vec![
+                    ("a".to_string(), EntryMode::FILE),
+                    ("a/".to_string(), EntryMode::DIR),
+                ]
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_recursive_file_list_finds_the_directory_on_a_later_page() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // `a-1` and `a-2` sort before `a/child`, so they fill the first page.
+            let page1 = r#"{
+                "success": true,
+                "result_info": {"cursor": "next"},
+                "result": [
+                    {"name": "a-1", "metadata": {"etag": "e1", "last_modified": "2026-01-01T00:00:00Z", "content_length": 1, "is_dir": false}},
+                    {"name": "a-2", "metadata": {"etag": "e2", "last_modified": "2026-01-01T00:00:00Z", "content_length": 1, "is_dir": false}}
+                ]
+            }"#;
+            let page2 = r#"{
+                "success": true,
+                "result_info": {"cursor": "unused"},
+                "result": [
+                    {"name": "a/child", "metadata": {"etag": "e3", "last_modified": "2026-01-01T00:00:00Z", "content_length": 1, "is_dir": false}},
+                    {"name": "a/other", "metadata": {"etag": "e4", "last_modified": "2026-01-01T00:00:00Z", "content_length": 1, "is_dir": false}}
+                ]
+            }"#;
+            let (transport, uris) = ListTransport::new(vec![page1, page2]);
+            let ctx = OperationContext::default().with_http_transport(HttpTransporter::new(transport));
+            let lister = CloudflareKvLister::new(test_core("/"), ctx, "a", false, Some(2));
+
+            let entries = collect_entries(lister).await;
+            assert_eq!(entries, vec![("a/".to_string(), EntryMode::DIR)]);
+
+            // The directory is reported once and listing stops there.
+            let uris = uris.lock().unwrap();
+            assert_eq!(uris.len(), 2);
+            assert!(uris[1].contains("cursor=next"), "{}", uris[1]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_recursive_file_list_reports_a_directory_marker_once() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let page = r#"{
+                "success": true,
+                "result_info": {"cursor": ""},
+                "result": [
+                    {"name": "a", "metadata": {"etag": "e1", "last_modified": "2026-01-01T00:00:00Z", "content_length": 0, "is_dir": true}},
+                    {"name": "a/child", "metadata": {"etag": "e2", "last_modified": "2026-01-01T00:00:00Z", "content_length": 1, "is_dir": false}}
+                ]
+            }"#;
+            let (transport, _uris) = ListTransport::new(vec![page]);
+            let ctx = OperationContext::default().with_http_transport(HttpTransporter::new(transport));
+            let lister = CloudflareKvLister::new(test_core("/"), ctx, "a", false, Some(100));
+
+            let entries = collect_entries(lister).await;
+            assert_eq!(entries, vec![("a/".to_string(), EntryMode::DIR)]);
         })
         .await
         .unwrap();
